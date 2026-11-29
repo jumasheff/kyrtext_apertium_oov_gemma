@@ -36,6 +36,7 @@ import itertools
 import json
 import os
 import random
+import re
 import subprocess
 import time
 from collections import Counter, defaultdict
@@ -79,6 +80,8 @@ ROWS_SCHEMA = pa.schema(
         ("mismatch", pa.bool_()),
         ("labels", pa.map_(pa.string(), pa.int32())),
         *[(k, pa.int32()) for k in [*_ODD_KINDS, "other_control"]],
+        ("cyrillic_letters", pa.int64()),
+        ("kyrgyz_letters", pa.int64()),  # ө ү ң: none in a long row = typed without them
     ]
 )
 ROW_WORDS_SCHEMA = pa.schema(
@@ -133,6 +136,18 @@ def part_stem(parts: Path, file: str, rg: int) -> Path:
 
 def _clean(s: str) -> str:
     return s.replace("\t", " ").replace("\n", " ")
+
+
+_CYRILLIC_RE = re.compile("[\u0400-\u04ff]")
+_KYRGYZ_SPECIAL = "өүңӨҮҢ"
+
+
+def letter_counts(text: str) -> dict[str, int]:
+    """Cyrillic letters, and the Kyrgyz-only letters ө ү ң among them."""
+    return {
+        "cyrillic_letters": len(_CYRILLIC_RE.findall(text)),
+        "kyrgyz_letters": sum(text.count(c) for c in _KYRGYZ_SPECIAL),
+    }
 
 
 def odd_kinds(text: str) -> dict[str, int]:
@@ -266,7 +281,7 @@ class Part:
                             ("known", nk), ("covered", nc), ("mismatch", i in bad),
                             ("labels", sorted(labels.items()))):  # fmt: skip
                 cols[name].append(v)
-            for k, v in odd_kinds(r["text"]).items():
+            for k, v in (odd_kinds(r["text"]) | letter_counts(r["text"])).items():
                 cols[k].append(v)
         if self.row_words is not None and words:
             items = sorted(words.items())

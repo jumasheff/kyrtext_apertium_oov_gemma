@@ -35,23 +35,24 @@ uv run kyrtext-oov-coverage data/processed/kyrtext_n100_seed1.jsonl
 The coverage report checks that the text rebuilt from Apertium's output equals each row,
 gives raw and repaired coverage (look-alike letters, number prefixes, Roman numerals,
 letter-spaced words: `src/kyrtext_oov/normalize.py`), and labels every unknown word.
-Only the `candidate` label is the lexicon list; `<stem>.oov.tsv` ranks it by rows.
+Only `candidate` and `candidate_substitute_letter` are the lexicon list; `<stem>.oov.tsv` ranks
+them by rows.
 
 ## Querying the corpus and the results
 
 `queries/views.sql` defines the DuckDB view `corpus` (the KyrText parquet files, keyed by
 `(file, row)`), table macros for the full-run outputs (`types()`, `oov()`, `candidates()`,
-`rows()`, `row_words()`; `oov_run1()` for the first run), and two helpers,
-`words_with(text, letters)` and `legacy_to_kyrgyz(word)`. The labels are defined in
+`rows()`, `row_words()`, `missing_letters()`; `oov_run1()` for the first run), and two helpers,
+`words_with(text, letters)` and `substitute_to_kyrgyz(word)`. The labels are defined in
 [docs/labels.md](docs/labels.md).
 
 ```bash
 uvx --from duckdb-cli duckdb -init queries/views.sql                 # interactive SQL
-uvx --from duckdb-cli duckdb -init queries/views.sql < queries/legacy_font.sql
+uvx --from duckdb-cli duckdb -init queries/views.sql < queries/substitute_letters.sql
 ```
 
 ```sql
-SELECT type, legacy_to_kyrgyz(type), tokens, rows FROM oov() WHERE type LIKE '%ї%' ORDER BY rows DESC;
+SELECT type, substitute_to_kyrgyz(type), tokens, rows FROM oov() WHERE type LIKE '%ї%' ORDER BY rows DESC;
 SELECT id, source, words_with(text, 'їєў') FROM corpus WHERE text LIKE '%ї%' LIMIT 5;
 SELECT source, sum(covered) / sum(words) FROM rows() GROUP BY source;
 ```
@@ -59,7 +60,8 @@ SELECT source, sum(covered) / sum(words) FROM rows() GROUP BY source;
 ## Full run
 
 ```bash
-uv run kyrtext-oov-full all --workers 3   # about 4.5 h; resumable; -> data/processed/full_v2/
+uv run kyrtext-oov-full all --workers 3   # about 5-7 h; resumable; -> data/processed/full_v2/
+uv run kyrtext-oov-suggest                # after it: candidates typed without ө ү ң
 ```
 
 See `src/kyrtext_oov/full.py` for the outputs.
