@@ -9,12 +9,19 @@ authors = [
 requires-python = ">=3.13"
 dependencies = [
     "google-genai>=3.6.1",
+    "huggingface-hub>=2.5.0",
+    "pyarrow>=26.0.1",
     "python-dotenv>=1.2.4",
     "tqdm>=4.70.1",
 ]
 
 [project.scripts]
 kyrtext-oov-sample = "kyrtext_oov.sample:main"
+kyrtext-oov-analyse = "kyrtext_oov.apertium:main"
+kyrtext-oov-draw = "kyrtext_oov.corpus:main"
+kyrtext-oov-coverage = "kyrtext_oov.coverage:main"
+kyrtext-oov-full = "kyrtext_oov.full:main"
+kyrtext-oov-suggest = "kyrtext_oov.suggest:main"
 
 [build-system]
 requires = ["uv_build>=0.11.32,<0.12.0"]
