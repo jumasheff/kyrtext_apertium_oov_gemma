@@ -11,6 +11,7 @@ get a bucket; "candidate" is the lexicon list. Writes next to the sample:
 
 import argparse
 import json
+import re
 import statistics
 import time
 import unicodedata
@@ -23,6 +24,7 @@ from kyrtext_oov import apertium as ap
 from kyrtext_oov import normalize as nz
 
 APOSTROPHES = ("'", "’", "ʼ", "`")
+CANDIDATE_LABELS = ("candidate", "candidate_legacy_font")  # the lexicon list
 
 
 @dataclass
@@ -37,6 +39,7 @@ class Occ:
     label: str = ""  # known | repaired:<how> | <bucket>
     repaired_as: str = ""
     glued: bool = False  # right after a unit ending in "." or an apostrophe, no blank
+    raw: str = ""  # the analyses of a known word, escaped, as in the stream ("/a1/a2")
 
     @property
     def covered(self) -> bool:
@@ -51,12 +54,15 @@ def kind(surface: str) -> str:
     return "other"
 
 
+_ODD = (chr(i) for i in range(0x110000) if unicodedata.category(chr(i)) in ("Cc", "Cf"))
+ODD_CHARS_RE = re.compile("[" + re.escape("".join(c for c in _ODD if c not in "\n\t")) + "]")
+
+
 def odd_chars(text: str) -> Counter:
     """Control and format characters other than newline and tab (e.g. \\r, U+00AD, U+200B)."""
     return Counter(
         f"U+{ord(c):04X} {unicodedata.name(c, unicodedata.category(c))}"
-        for c in text
-        if unicodedata.category(c) in ("Cc", "Cf") and c not in "\n\t"
+        for c in ODD_CHARS_RE.findall(text)
     )
 
 
@@ -79,8 +85,9 @@ def collect(rows: list[dict], results: list[ap.RowAnalysis]):
             i = next((k for k, (a, b) in enumerate(pairs) if a != b), None)
             i = min(len(restored), len(text)) if i is None else i
             mismatches.append(
-                {"id": row["id"], "at": i, "input": text[i : i + 40], "got": restored[i : i + 40]}
-            )
+                {"index": ri, "id": row["id"], "at": i,
+                 "input": text[i : i + 40], "got": restored[i : i + 40]}
+            )  # fmt: skip
         pos, run, prev = 0, [], None
         for t in [*ap.lex(res.stream), "\n"]:  # the final blank closes the last run
             glued = isinstance(prev, ap.Unit) and prev.surface.endswith((".", *APOSTROPHES))
@@ -88,7 +95,8 @@ def collect(rows: list[dict], results: list[ap.RowAnalysis]):
             if isinstance(t, ap.Unit) and kind(t.surface) == "word":
                 start, pos = pos, pos + len(t.surface)
                 label = "known" if t.known else ""
-                occs.append(Occ(ri, t.surface, t.known, start, pos, label, glued=glued))
+                raw = t.raw if t.known else ""
+                occs.append(Occ(ri, t.surface, t.known, start, pos, label, glued=glued, raw=raw))
                 if len(t.surface) == 1 and t.surface.isupper():
                     run.append(len(occs) - 1)
                     continue
@@ -126,11 +134,57 @@ def label_unknown(occs: list[Occ], runs: list[list[int]], image: str = ap.IMAGE)
                 break
     for o in occs:
         if not o.label:
-            o.label = nz.bucket(nz.fix_lookalikes(o.surface))
+            o.label = nz.bucket(nz.normal_form(o.surface))
             # "С.И.У.тин", "АКИpress'тин": a case suffix cut off from initials or a name.
             # Suffixes are short; a longer glued word ("К.Р.Ж.-процесстик") stays a candidate.
             if o.label == "candidate" and o.glued and o.surface.islower() and len(o.surface) <= 5:
                 o.label = "glued_suffix"
+    language_labels(occs)
+
+
+# A row with this many legacy-font repairs is typed (at least in part) in a legacy font.
+LEGACY_ROW_MIN = 2
+
+
+def language_labels(occs: list[Occ]) -> None:
+    """Candidates with letters from other alphabets: legacy font or another language.
+
+    Strong letter evidence labels the word directly (nz.letter_evidence). Weak evidence
+    is decided by the word's row: ї/є/ў are legacy-font letters in a row with
+    LEGACY_ROW_MIN legacy-font repairs, else Ukrainian/Uzbek; қ/ғ and і go to the
+    language with more strong words in the row, or keep a "may_be_x_or_y" label.
+    """
+    ev = {i: e for i, o in enumerate(occs) if o.label == "candidate"
+          for e in [nz.letter_evidence(o.surface)] if e}  # fmt: skip
+    if not ev:
+        return
+    rows: dict[int, Counter] = defaultdict(Counter)
+    for o in occs:
+        if o.label.startswith("repaired:") and "legacy_font" in o.label:
+            rows[o.row]["legacy_font"] += 1
+    for i, e in ev.items():
+        if e in ("kazakh", "uzbek_tajik", "ukrainian"):
+            rows[occs[i].row][e] += 1
+    for i, e in ev.items():  # ї є ў: decided by the legacy-font repairs in the row
+        if e.startswith("legacy_font_or_"):
+            row = rows[occs[i].row]
+            if row["legacy_font"] >= LEGACY_ROW_MIN:
+                ev[i] = "legacy_font"
+            else:
+                ev[i] = e.removeprefix("legacy_font_or_")
+                row[ev[i]] += 1
+    for i, e in ev.items():  # қ ғ, і: decided by the strong evidence in the row
+        if "_or_" in e:
+            a, b = e.split("_or_")
+            row = rows[occs[i].row]
+            if row[a] != row[b]:
+                ev[i] = a if row[a] > row[b] else b
+    for i, e in ev.items():
+        o = occs[i]
+        if e == "legacy_font":
+            o.label, o.repaired_as = "candidate_legacy_font", nz.normal_form(o.surface)
+        else:
+            o.label = f"may_be_{e}"
 
 
 def summarise(rows: list[dict], occs: list[Occ], mismatches: list, seconds: float) -> dict:
@@ -203,6 +257,9 @@ def summarise(rows: list[dict], occs: list[Occ], mismatches: list, seconds: floa
             "tokens_in_noise_buckets": round(
                 sum(o.label in nz.NOISE_BUCKETS for o in occs) / n, 4
             ),
+            "tokens_in_foreign_labels": round(
+                sum(o.label in nz.FOREIGN_LABELS for o in occs) / n, 4
+            ),
         },
         "labels": label_table,
         "coverage_by_source": {
@@ -224,7 +281,7 @@ def write_oov(path: Path, rows: list[dict], occs: list[Occ]) -> None:
 
     def order(item):
         (_, label), v = item
-        return (label != "candidate", -len({o.row for o in v}), -len(v), item[0])
+        return (label not in CANDIDATE_LABELS, -len({o.row for o in v}), -len(v), item[0])
 
     with path.open("w", encoding="utf-8") as f:
         f.write("label\ttype\trows\ttokens\tsources\trepaired_as\tcontext\n")
@@ -247,7 +304,8 @@ def report(s: dict) -> str:
         f"text check: {len(s['integrity_mismatches'])} mismatches",
         f"coverage tokens: raw {c['tokens_raw']:.1%}  repaired {c['tokens_repaired']:.1%}"
         f"   types: raw {c['types_raw']:.1%}  repaired {c['types_repaired']:.1%}"
-        f"   noise buckets {c['tokens_in_noise_buckets']:.1%} of tokens",
+        f"   noise buckets {c['tokens_in_noise_buckets']:.1%} of tokens"
+        f"   foreign {c['tokens_in_foreign_labels']:.1%}",
         "",
         f"{'label':28}{'tokens':>8}{'share':>8}{'types':>7}{'rows':>6}  examples",
     ]

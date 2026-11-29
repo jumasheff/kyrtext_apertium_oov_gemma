@@ -97,3 +97,23 @@ def test_analyse_rows_keeps_rows_apart_and_text_intact():
     assert [ap.restore_text(r.stream) for r in res] == texts
     assert [u.surface for u in res[0].units] == ["бала", "окуду"]
     assert res[2].units == ()
+
+
+def test_multiword_unknown_is_analysed_again_word_by_word(monkeypatch):
+    def fake_run(stream_in, image):
+        rows = ap._MARK_RE.split(stream_in)[0:-1:2]
+        known = {"кабыл": "^кабыл/кабыл<n>$", "жана": "^жана/жана<cnjcoo>$"}
+        out = []
+        for r in rows:
+            if r == "кабыл алгыч жана":  # the hfst-proc artefact
+                out.append("^кабыл алгыч/*кабыл алгыч$ ^жана/жана<cnjcoo>$")
+            else:
+                out.append(known.get(r, f"^{r}/*{r}$"))
+        return "".join(s + ap._MARK.format(i) for i, s in enumerate(out))
+
+    monkeypatch.setattr(ap, "_run", fake_run)
+    [res] = ap.analyse_rows(["кабыл алгыч жана"])
+    assert [(u.surface, u.known) for u in res.units] == [
+        ("кабыл", True), ("алгыч", False), ("жана", True),
+    ]  # fmt: skip
+    assert ap.restore_text(res.stream) == "кабыл алгыч жана"

@@ -20,6 +20,7 @@ kyrtext-oov-sample = "kyrtext_oov.sample:main"
 kyrtext-oov-analyse = "kyrtext_oov.apertium:main"
 kyrtext-oov-draw = "kyrtext_oov.corpus:main"
 kyrtext-oov-coverage = "kyrtext_oov.coverage:main"
+kyrtext-oov-full = "kyrtext_oov.full:main"
 
 [build-system]
 requires = ["uv_build>=0.11.32,<0.12.0"]

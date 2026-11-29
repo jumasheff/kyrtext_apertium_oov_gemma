@@ -15,6 +15,7 @@ Usage:
 import re
 import subprocess
 import sys
+from collections import defaultdict
 from collections.abc import Iterator
 from dataclasses import dataclass
 
@@ -26,6 +27,14 @@ KIR_COMMIT = "c5d15a1181eabc0b8dbf96290dafce8bad5b6232"  # image label, apertium
 MODE = "kir-morph"  # hfst-proc -w /opt/apertium-kir/kir.automorf.hfst
 
 _RESERVED = frozenset("[]^$/\\@<>{}*#+~")
+_ESCAPE_TABLE = str.maketrans({c: "\\" + c for c in _RESERVED})
+
+# The corpus is ~9.5 GB and the analyser output ~18x that, so parsing is done with
+# regular expressions (C speed), not a Python loop over characters.
+# A unit: ^surface$ or ^surface/analyses$, where surface has no unescaped / or $.
+_UNIT_RE = re.compile(r"\^([^\\/$]*(?:\\.[^\\/$]*)*)((?:/[^\\$]*(?:\\.[^\\$]*)*)?)\$", re.S)
+_ESCAPED_RE = re.compile(r"\\(.)", re.S)
+_BARE_CARET_RE = re.compile(r"(?<!\\)(?:\\\\)*\^")  # a ^ not escaped by a backslash
 
 
 def provenance() -> dict:
@@ -33,27 +42,51 @@ def provenance() -> dict:
 
 
 def escape(text: str) -> str:
-    return "".join("\\" + c if c in _RESERVED else c for c in text)
+    return text.translate(_ESCAPE_TABLE)
 
 
 def _unescape(s: str) -> str:
-    out = []
-    chars = iter(s)
-    for c in chars:
-        out.append(next(chars, "") if c == "\\" else c)
-    return "".join(out)
+    return _ESCAPED_RE.sub(r"\1", s) if "\\" in s else s
+
+
+def _split_fields(s: str) -> list[str]:
+    """Split on unescaped "/"."""
+    fields, buf, i = [], [], 0
+    while i < len(s):
+        if s[i] == "\\":
+            buf.append(s[i : i + 2])
+            i += 2
+        elif s[i] == "/":
+            fields.append("".join(buf))
+            buf = []
+            i += 1
+        else:
+            buf.append(s[i])
+            i += 1
+    fields.append("".join(buf))
+    return fields
 
 
 @dataclass(frozen=True)
 class Unit:
-    """One lexical unit: a surface form and its analyses (empty when unknown)."""
+    """One lexical unit: a surface form and its analyses (empty when unknown).
+
+    raw is the escaped part after the surface as in the stream: "/a1/a2", or "/*w"
+    for an unknown word. The analyses are split from it only when asked for.
+    """
 
     surface: str
-    analyses: tuple[str, ...]
+    raw: str = ""
 
     @property
     def known(self) -> bool:
-        return bool(self.analyses)
+        return bool(self.raw) and not self.raw.startswith("/*")
+
+    @property
+    def analyses(self) -> tuple[str, ...]:
+        if not self.known:
+            return ()
+        return tuple(_unescape(a) for a in _split_fields(self.raw[1:]))
 
 
 def lex(stream: str) -> Iterator[str | Unit]:
@@ -62,44 +95,22 @@ def lex(stream: str) -> Iterator[str | Unit]:
     A unit is ^surface/analysis1/analysis2$; an unknown word is ^w/*w$.
     Joining blanks and unit surfaces gives back the analysed text (see restore_text).
     """
-    i, n = 0, len(stream)
-    blank: list[str] = []
-    while i < n:
-        c = stream[i]
-        if c == "\\":
-            blank.append(stream[i + 1 : i + 2])
-            i += 2
-            continue
-        if c != "^":
-            blank.append(c)
-            i += 1
-            continue
-        if blank:
-            yield "".join(blank)
-            blank = []
-        fields, buf, j = [], [], i + 1
-        while j < n and stream[j] != "$":
-            c = stream[j]
-            if c == "\\":
-                buf.append(stream[j : j + 2])
-                j += 2
-            elif c == "/":
-                fields.append("".join(buf))
-                buf = []
-                j += 1
-            else:
-                buf.append(c)
-                j += 1
-        if j >= n:
-            raise ValueError(f"unterminated lexical unit at offset {i}")
-        fields.append("".join(buf))
-        analyses = fields[1:]
-        if len(analyses) == 1 and analyses[0].startswith("*"):
-            analyses = []
-        yield Unit(_unescape(fields[0]), tuple(_unescape(a) for a in analyses))
-        i = j + 1
-    if blank:
-        yield "".join(blank)
+    pos = 0
+    for m in _UNIT_RE.finditer(stream):
+        if m.start() > pos:
+            yield _blank(stream, pos, m.start())
+        yield Unit(_unescape(m.group(1)), m.group(2))
+        pos = m.end()
+    if pos < len(stream):
+        yield _blank(stream, pos, len(stream))
+
+
+def _blank(stream: str, start: int, end: int) -> str:
+    gap = stream[start:end]
+    m = _BARE_CARET_RE.search(gap)
+    if m:
+        raise ValueError(f"unterminated lexical unit at offset {start + m.end() - 1}")
+    return _unescape(gap)
 
 
 def parse_stream(stream: str) -> Iterator[Unit]:
@@ -150,9 +161,51 @@ def split_rows(out: str, n: int) -> list[str]:
     return segs
 
 
-def analyse_rows(texts: list[str], image: str = IMAGE) -> list[RowAnalysis]:
+def _analyse_streams(texts: list[str], image: str) -> list[str]:
     out = _run("".join(escape(t) + _MARK.format(i) for i, t in enumerate(texts)), image)
-    return [RowAnalysis(s, tuple(parse_stream(s))) for s in split_rows(out, len(texts))]
+    return split_rows(out, len(texts))
+
+
+# hfst-proc sometimes returns one unknown unit for several words, "^кабыл алгыч/*кабыл
+# алгыч$", when a multiword entry ("кабыл ал-") starts to match and then fails. Whether
+# it does depends on where the words are in the input stream, so the same row came out
+# differently in a 1M- and a 3M-character batch (KyrText test split, 2026-11-29). Each
+# word of such a unit is analysed again on its own, which does not depend on the batch.
+_MAYBE_MULTI_RE = re.compile(r"\^[^$^]*\s[^$^]*/\*")  # cheap pre-check, may over-match
+_SPACE_RE = re.compile(r"(\s+)")
+
+
+def _resplit_multiword_unknowns(streams: list[str], image: str) -> list[str]:
+    todo = []  # (stream index, unit start, unit end, [word, space, word, ...])
+    for i, s in enumerate(streams):
+        if not _MAYBE_MULTI_RE.search(s):
+            continue
+        for m in _UNIT_RE.finditer(s):
+            surface = _unescape(m.group(1))
+            if m.group(2).startswith("/*") and _SPACE_RE.search(surface):
+                todo.append((i, m.start(), m.end(), _SPACE_RE.split(surface)))
+    if not todo:
+        return streams
+    words = [w for *_, parts in todo for w in parts[0::2] if w]
+    analysed = iter(_analyse_streams(words, image))
+    out, pos, buf = list(streams), {}, defaultdict(list)
+    for i, start, end, parts in todo:
+        s = streams[i]
+        buf[i].append(s[pos.get(i, 0) : start])
+        for k, part in enumerate(parts):
+            if k % 2:
+                buf[i].append(part)  # whitespace: a blank, nothing to escape
+            elif part:
+                buf[i].append(next(analysed))
+        pos[i] = end
+    for i, pieces in buf.items():
+        out[i] = "".join(pieces) + streams[i][pos[i] :]
+    return out
+
+
+def analyse_rows(texts: list[str], image: str = IMAGE) -> list[RowAnalysis]:
+    streams = _resplit_multiword_unknowns(_analyse_streams(texts, image), image)
+    return [RowAnalysis(s, tuple(parse_stream(s))) for s in streams]
 
 
 def analyse(text: str, image: str = IMAGE) -> list[Unit]:
