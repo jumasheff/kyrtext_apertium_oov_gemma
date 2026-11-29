@@ -24,7 +24,7 @@ from kyrtext_oov import apertium as ap
 from kyrtext_oov import normalize as nz
 
 APOSTROPHES = ("'", "’", "ʼ", "`")
-CANDIDATE_LABELS = ("candidate", "candidate_legacy_font")  # the lexicon list
+CANDIDATE_LABELS = ("candidate", "candidate_substitute_letter")  # the lexicon list
 
 
 @dataclass
@@ -115,7 +115,7 @@ def label_unknown(occs: list[Occ], runs: list[list[int]], image: str = ap.IMAGE)
     tries = {i: nz.repairs(o.surface) for i, o in enumerate(occs) if not o.known}
     tries = {i: r for i, r in tries.items() if r}
     spaced = [(run, "".join(occs[i].surface for i in run)) for run in runs]
-    forms = sorted({f for r in tries.values() for _, f in r} | {f for _, f in spaced})
+    forms = sorted({f for r in tries.values() for _, fs in r for f in fs} | {f for _, f in spaced})
     known = {}
     for f, res in zip(forms, ap.analyse_rows(forms, image) if forms else [], strict=True):
         words = [u for u in res.units if kind(u.surface) == "word"]
@@ -128,31 +128,42 @@ def label_unknown(occs: list[Occ], runs: list[list[int]], image: str = ap.IMAGE)
     for i, r in tries.items():
         if occs[i].label:
             continue
-        for how, f in r:
-            if known[f]:
-                occs[i].label, occs[i].repaired_as = f"repaired:{how}", f
+        for how, fs in r:
+            ok = [f for f in fs if known[f]]
+            if len(ok) == 1:
+                occs[i].label, occs[i].repaired_as = f"repaired:{how}", ok[0]
+                break
+            if ok:  # an ambiguous letter with two known readings: no repair
+                occs[i].repaired_as = "|".join(ok)
                 break
     for o in occs:
-        if not o.label:
-            o.label = nz.bucket(nz.normal_form(o.surface))
-            # "С.И.У.тин", "АКИpress'тин": a case suffix cut off from initials or a name.
-            # Suffixes are short; a longer glued word ("К.Р.Ж.-процесстик") stays a candidate.
-            if o.label == "candidate" and o.glued and o.surface.islower() and len(o.surface) <= 5:
-                o.label = "glued_suffix"
+        if o.label:
+            continue
+        if nz.looks_like_mojibake(o.surface):  # before bucketing the re-decoded form
+            o.label, o.repaired_as = "mojibake", nz.fix_mojibake(o.surface)
+            continue
+        o.label = nz.bucket(nz.normal_form(o.surface))
+        # "С.И.У.тин", "АКИpress'тин": a case suffix cut off from initials or a name.
+        # Suffixes are short; a longer glued word ("К.Р.Ж.-процесстик") stays a candidate.
+        if o.label == "candidate" and o.glued and o.surface.islower() and len(o.surface) <= 5:
+            o.label = "glued_suffix"
     language_labels(occs)
 
 
-# A row with this many legacy-font repairs is typed (at least in part) in a legacy font.
-LEGACY_ROW_MIN = 2
+# A row with this many substitute-letter repairs is typed (at least in part) with
+# substitute letters, for example in an old Kyrgyz font.
+SUBSTITUTE_ROW_MIN = 2
+_STRONG = ("kazakh", "uzbek_tajik", "ukrainian", "other_cyrillic")
 
 
 def language_labels(occs: list[Occ]) -> None:
-    """Candidates with letters from other alphabets: legacy font or another language.
+    """Candidates with letters from other alphabets: substitute letters or another language.
 
     Strong letter evidence labels the word directly (nz.letter_evidence). Weak evidence
-    is decided by the word's row: ї/є/ў are legacy-font letters in a row with
-    LEGACY_ROW_MIN legacy-font repairs, else Ukrainian/Uzbek; қ/ғ and і go to the
-    language with more strong words in the row, or keep a "may_be_x_or_y" label.
+    is decided by the word's row: ї є ў җ are substitute letters in a row with
+    SUBSTITUTE_ROW_MIN substitute-letter repairs, else Ukrainian / Uzbek / other Cyrillic;
+    қ ғ and і go to the language with more strong words in the row, or keep a
+    "may_be_x_or_y" label.
     """
     ev = {i: e for i, o in enumerate(occs) if o.label == "candidate"
           for e in [nz.letter_evidence(o.surface)] if e}  # fmt: skip
@@ -160,18 +171,18 @@ def language_labels(occs: list[Occ]) -> None:
         return
     rows: dict[int, Counter] = defaultdict(Counter)
     for o in occs:
-        if o.label.startswith("repaired:") and "legacy_font" in o.label:
-            rows[o.row]["legacy_font"] += 1
+        if o.label.startswith("repaired:") and "substitute_letter" in o.label:
+            rows[o.row]["substitute_letter"] += 1
     for i, e in ev.items():
-        if e in ("kazakh", "uzbek_tajik", "ukrainian"):
+        if e in _STRONG:
             rows[occs[i].row][e] += 1
-    for i, e in ev.items():  # ї є ў: decided by the legacy-font repairs in the row
-        if e.startswith("legacy_font_or_"):
+    for i, e in ev.items():  # ї є ў җ: decided by the substitute-letter repairs in the row
+        if e.startswith("substitute_letter_or_"):
             row = rows[occs[i].row]
-            if row["legacy_font"] >= LEGACY_ROW_MIN:
-                ev[i] = "legacy_font"
+            if row["substitute_letter"] >= SUBSTITUTE_ROW_MIN:
+                ev[i] = "substitute_letter"
             else:
-                ev[i] = e.removeprefix("legacy_font_or_")
+                ev[i] = e.removeprefix("substitute_letter_or_")
                 row[ev[i]] += 1
     for i, e in ev.items():  # қ ғ, і: decided by the strong evidence in the row
         if "_or_" in e:
@@ -181,8 +192,9 @@ def language_labels(occs: list[Occ]) -> None:
                 ev[i] = a if row[a] > row[b] else b
     for i, e in ev.items():
         o = occs[i]
-        if e == "legacy_font":
-            o.label, o.repaired_as = "candidate_legacy_font", nz.normal_form(o.surface)
+        if e == "substitute_letter":
+            o.label = "candidate_substitute_letter"
+            o.repaired_as = "|".join(nz.normal_forms(o.surface))
         else:
             o.label = f"may_be_{e}"
 

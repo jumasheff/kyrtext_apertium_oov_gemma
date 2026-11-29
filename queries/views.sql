@@ -52,7 +52,13 @@ SELECT * FROM read_csv('data/processed/full/kyrtext_full.oov.tsv.gz',
 CREATE OR REPLACE MACRO words_with(t, letters) AS
     regexp_extract_all(t, '[^\s]*[' || letters || '][^\s]*');
 
--- Legacy-font letters back to Kyrgyz (as in normalize.LEGACY_LETTERS, without і):
--- ї џ ʏ γ -> ү, є ј ɵ ѳ -> ө, ў њ ӊ ѕ -> ң.
-CREATE OR REPLACE MACRO legacy_to_kyrgyz(w) AS
-    translate(w, 'їџʏγєјɵѳўњӊѕЇЏЄЈƟѲЎЊӉЅ', 'үүүүөөөөңңңңҮҮӨӨӨӨҢҢҢҢ');
+-- Substitute letters back to Kyrgyz (as in normalize.SUBSTITUTE_LETTERS, without і and
+-- without the letters with two readings): ѳ ɵ θ є ј -> ө, ї џ ʏ γ υ -> ү,
+-- ӊ ӈ ҥ ў њ ѕ -> ң, җ -> ж.
+CREATE OR REPLACE MACRO substitute_to_kyrgyz(w) AS
+    translate(w, 'ѳɵθєјїџʏγυӊӈҥўњѕҗѲƟΘЄЈЇЏΥӉӇҤЎЊЅҖ', 'өөөөөүүүүүңңңңңңжӨӨӨӨӨҮҮҮҢҢҢҢҢҢЖ');
+
+-- Candidates that may be typed without ө ү ң (written by kyrtext-oov-suggest).
+CREATE OR REPLACE MACRO missing_letters(dir := 'data/processed/full_v2') AS TABLE
+SELECT * FROM read_csv(dir || '/kyrtext_full.missing_letters.tsv',
+    delim = '\t', quote = '', escape = '', header = true, all_varchar = true);

@@ -60,10 +60,10 @@ def test_parts_then_merge(corpus_dir, monkeypatch):
     assert labels["known"] == (5, 4, 4)  # бала x2, окуду, сот, китеп ("А" is not known here)
     assert labels["candidate"] == (4, 2, 4)  # доогер x3, жазык
     assert labels["repaired:spaced_letters"][0] == 5  # Т А П Т Ы -> ТАПТЫ
-    assert labels["repaired:legacy_font"] == (1, 1, 1)
+    assert labels["repaired:substitute_letter"] == (1, 1, 1)
     assert labels["single_letter_or_initials"] == (1, 1, 1)
     assert s["coverage"]["tokens_raw"] == round(5 / 16, 4)
-    assert s["coverage"]["tokens_repaired"] == round(11 / 16, 4)  # + 5 spaced + 1 legacy
+    assert s["coverage"]["tokens_repaired"] == round(11 / 16, 4)  # + 5 spaced + 1 substitute
 
     lines = (out / "kyrtext_full.candidates.tsv").read_text(encoding="utf-8").splitlines()
     assert lines[0].split("\t") == full.CANDIDATE_COLUMNS
@@ -79,7 +79,7 @@ def test_parts_then_merge(corpus_dir, monkeypatch):
     assert len(rows) == 12
     assert json.loads(by_key[("бала", "known")]["analyses"]) == {"бала": "бала<x>"}
     assert json.loads(by_key[("т", "repaired:spaced_letters")]["forms"]) == {"Т": 2}
-    assert by_key[("тѳмѳнкү", "repaired:legacy_font")]["repaired_as"] == "төмөнкү"
+    assert by_key[("тѳмѳнкү", "repaired:substitute_letter")]["repaired_as"] == "төмөнкү"
 
     row_facts = (
         pa.concat_tables([pq.read_table(p) for p in sorted((out / "parts").glob("*.rows.parquet"))])
@@ -92,6 +92,8 @@ def test_parts_then_merge(corpus_dir, monkeypatch):
         ("train-0.parquet", 2, 4, 1),
         ("train-0.parquet", 3, 2, 1),
     ]
+    # row 2 "китеп тѳмѳнкү доогер к": 19 Cyrillic letters, one ү (ѳ is not counted)
+    assert (row_facts[2]["cyrillic_letters"], row_facts[2]["kyrgyz_letters"]) == (19, 1)
     assert dict(row_facts[1]["labels"]) == {
         "candidate": 1, "known": 1, "repaired:spaced_letters": 5,
     }  # fmt: skip
