@@ -51,7 +51,7 @@ def test_label_unknown(monkeypatch):
     assert ("А", "known") in labels  # known on its own, stays known
     assert ("П", "repaired:spaced_letters") in labels
     assert ("К", "single_letter_or_initials") in labels
-    assert ("тѳмѳнкү", "repaired:lookalike") in labels
+    assert ("тѳмѳнкү", "repaired:legacy_font") in labels
     assert ("доогер", "candidate") in labels
     assert ("тин", "glued_suffix") in labels
     assert ("org", "latin") in labels  # glued, but Latin wins
@@ -63,3 +63,33 @@ def test_long_glued_word_stays_candidate(monkeypatch):
     occs, runs, _ = cv.collect(rows, res)
     cv.label_unknown(occs, runs)
     assert [o.label for o in occs] == ["single_letter_or_initials", "candidate"]
+
+
+def test_language_labels_use_the_row():
+    def occ(row, w, label="candidate"):
+        return cv.Occ(row, w, False, 0, len(w), label)
+
+    occs = [
+        occ(0, "кєрдї", "repaired:legacy_font"),  # row 0 is typed in a legacy font
+        occ(0, "їчїн", "repaired:legacy_font"),
+        occ(0, "дїжїр"),
+        occ(1, "Київ"),  # row 1: ї without legacy-font repairs
+        occ(1, "світ"),
+        occ(2, "және"),  # row 2: strong Kazakh evidence
+        occ(2, "қажет"),
+        occ(2, "бір"),
+        occ(3, "қажет"),  # row 3: no strong evidence
+        occ(3, "доогер"),
+    ]
+    cv.language_labels(occs)
+    got = [(o.surface, o.label, o.repaired_as) for o in occs[2:]]
+    assert got == [
+        ("дїжїр", "candidate_legacy_font", "дүжүр"),
+        ("Київ", "may_be_ukrainian", ""),
+        ("світ", "may_be_ukrainian", ""),
+        ("және", "may_be_kazakh", ""),
+        ("қажет", "may_be_kazakh", ""),
+        ("бір", "may_be_kazakh", ""),
+        ("қажет", "may_be_kazakh_or_uzbek_tajik", ""),
+        ("доогер", "candidate", ""),
+    ]
